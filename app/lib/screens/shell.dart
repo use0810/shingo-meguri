@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+import '../store.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/icons.dart';
@@ -22,8 +23,30 @@ class Shell extends StatefulWidget {
   State<Shell> createState() => _ShellState();
 }
 
-class _ShellState extends State<Shell> {
+class _ShellState extends State<Shell> with WidgetsBindingObserver {
   Section _section = Section.home;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // 起動時に、電波のない場所で貯まった読み取り記録を送る
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) StoreScope.read(context).flushScans();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // アプリに戻ってきたとき（電波のある場所に移ったかもしれない）にも送る
+    if (state == AppLifecycleState.resumed) StoreScope.read(context).flushScans();
+  }
 
   void _go(Section section) => setState(() => _section = section);
 

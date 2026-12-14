@@ -560,6 +560,36 @@ Future<bool> confirmSheet(
   return result ?? false;
 }
 
+/// お知らせ用の小さなダイアログ（ボタンは「閉じる」だけ）
+Future<void> infoSheet(BuildContext context, {required String title, required String message}) {
+  return showDialog<void>(
+    context: context,
+    barrierColor: const Color(0x8C1E2819),
+    builder: (context) => Dialog(
+      backgroundColor: C.card,
+      insetPadding: const EdgeInsets.all(16),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 360),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 22, 18, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(title, style: ts(20, weight: FontWeight.w900)),
+              const SizedBox(height: 8),
+              Text(message, style: ts(15, height: 1.7)),
+              const SizedBox(height: 12),
+              PrimaryButton('閉じる', onTap: () => Navigator.of(context).pop()),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 /// 丸い白ボタン（閉じる など）
 class RoundIconButton extends StatelessWidget {
   const RoundIconButton({

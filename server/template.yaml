@@ -1,0 +1,342 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  新郷観光アプリのサーバー（東京リージョンで運用）。
+  1) 特典の照合：クーポンを消費済みにするとき端末ごとに1回だけ記録し、入れ直しての二重利用を防ぐ。
+  2) 利用状況の集計：QRの読み取り記録（日付・地点）を受け取り、役場への報告用に保存する。
+  個人情報は扱わない（端末IDのハッシュ・日付・地点のみ）。
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    AllowedValues: [30, 60, 90, 180, 365]
+    Description: Lambda のログを残す日数
+
+Resources:
+  RecordsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          特典の利用記録（pk = 端末ID#特典ID、kind=redeem）と、読み取り記録
+          （pk = scan#日付#地点#端末ID、kind=scan）を1つの表に入れる。件数が少ないので集計は Scan で足りる
+        must:
+          - 役場への報告根拠になるため、スタック削除でも消さない（Retain・削除保護）
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      DeletionProtectionEnabled: true
+
+  # ---------- 特典の照合 POST /redeem ----------
+
+  RedeemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-redeem
+      RetentionInDays: !Ref LogRetentionDays
+
+  RedeemRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: 最小権限（この表への PutItem/GetItem と、自分のロググループへの書き込みのみ）
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: redeem
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                Resource: !GetAtt RecordsTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt RedeemLogGroup.Arn
+
+  RedeemFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: RedeemLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: テストは server/api.test.js がこのコードを直接読み込んで行う
+        must:
+          - インラインのコードは 4096 バイト以内（CloudFormation の ZipFile の上限）
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-redeem
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 5
+      Role: !GetAtt RedeemRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref RecordsTable
+      Code:
+        ZipFile: |
+          const { DynamoDBClient, PutItemCommand, GetItemCommand } = require("@aws-sdk/client-dynamodb");
+          const db = new DynamoDBClient({});
+          const TABLE = process.env.TABLE_NAME;
+          const BENEFITS = new Set(["sato", "complete"]);
+          const DEVICE = /^[a-f0-9]{64}$/;
+          const PLATFORMS = new Set(["ios", "android"]);
+          const reply = (statusCode, body) => ({
+            statusCode,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          exports.handler = async (event) => {
+            let body;
+            try {
+              const raw = event.isBase64Encoded ? Buffer.from(event.body || "", "base64").toString() : event.body;
+              body = JSON.parse(raw || "{}");
+            } catch {
+              return reply(400, { ok: false, reason: "bad-request" });
+            }
+            const { deviceId, benefitId, platform } = body;
+            if (typeof deviceId !== "string" || !DEVICE.test(deviceId) || !BENEFITS.has(benefitId)) {
+              return reply(400, { ok: false, reason: "bad-request" });
+            }
+            const pk = `${deviceId}#${benefitId}`;
+            const redeemedAt = new Date().toISOString();
+            try {
+              await db.send(new PutItemCommand({
+                TableName: TABLE,
+                Item: {
+                  pk: { S: pk },
+                  kind: { S: "redeem" },
+                  benefitId: { S: benefitId },
+                  platform: { S: PLATFORMS.has(platform) ? platform : "unknown" },
+                  redeemedAt: { S: redeemedAt },
+                },
+                ConditionExpression: "attribute_not_exists(pk)",
+              }));
+              return reply(200, { ok: true, redeemedAt });
+            } catch (error) {
+              if (error.name === "ConditionalCheckFailedException") {
+                const found = await db.send(new GetItemCommand({ TableName: TABLE, Key: { pk: { S: pk } } }));
+                return reply(409, { ok: false, reason: "already-redeemed", redeemedAt: found.Item?.redeemedAt?.S ?? null });
+              }
+              console.error("redeem failed", error.name);
+              return reply(500, { ok: false, reason: "server-error" });
+            }
+          };
+
+  # ---------- 利用状況の集計 POST /events ----------
+
+  EventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-events
+      RetentionInDays: !Ref LogRetentionDays
+
+  EventsRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: 最小権限（この表への PutItem と、自分のロググループへの書き込みのみ）
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: events
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:PutItem
+                Resource: !GetAtt RecordsTable.Arn
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt EventsLogGroup.Arn
+
+  EventsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: EventsLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: >-
+          電波のない場所で貯めた読み取り記録を、電波が戻ったときにまとめて受け取る。
+          同じ端末・地点・日付は同じキーになるので、二重に送られても1件のまま
+        must:
+          - インラインのコードは 4096 バイト以内
+          - 地点IDの一覧はアプリの lib/logic.dart の spots と揃える
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-events
+      Runtime: nodejs22.x
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 10
+      Role: !GetAtt EventsRole.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref RecordsTable
+      Code:
+        ZipFile: |
+          const { DynamoDBClient, PutItemCommand } = require("@aws-sdk/client-dynamodb");
+          const db = new DynamoDBClient({});
+          const TABLE = process.env.TABLE_NAME;
+          const SPOTS = new Set(["christ", "green", "office", "onsen", "herai", "nishikoshi"]);
+          const DEVICE = /^[a-f0-9]{64}$/;
+          const DAY = /^20\d\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+          const PLATFORMS = new Set(["ios", "android"]);
+          const reply = (statusCode, body) => ({
+            statusCode,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          exports.handler = async (event) => {
+            let body;
+            try {
+              const raw = event.isBase64Encoded ? Buffer.from(event.body || "", "base64").toString() : event.body;
+              body = JSON.parse(raw || "{}");
+            } catch {
+              return reply(400, { ok: false, reason: "bad-request" });
+            }
+            const { deviceId, platform, scans } = body;
+            if (typeof deviceId !== "string" || !DEVICE.test(deviceId) || !Array.isArray(scans) || scans.length > 50) {
+              return reply(400, { ok: false, reason: "bad-request" });
+            }
+            const valid = scans.filter((s) => s && SPOTS.has(s.spotId) && DAY.test(s.date) && Number.isInteger(s.hour) && s.hour >= 0 && s.hour < 24);
+            const os = PLATFORMS.has(platform) ? platform : "unknown";
+            const receivedAt = new Date().toISOString();
+            try {
+              await Promise.all(valid.map((s) => db.send(new PutItemCommand({
+                TableName: TABLE,
+                Item: {
+                  pk: { S: `scan#${s.date}#${s.spotId}#${deviceId}` },
+                  kind: { S: "scan" },
+                  date: { S: s.date },
+                  spotId: { S: s.spotId },
+                  hour: { N: String(s.hour) },
+                  device: { S: deviceId },
+                  platform: { S: os },
+                  receivedAt: { S: receivedAt },
+                },
+              }))));
+              return reply(200, { ok: true, accepted: valid.length });
+            } catch (error) {
+              console.error("events failed", error.name);
+              return reply(500, { ok: false, reason: "server-error" });
+            }
+          };
+
+  # ---------- API ----------
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-api
+      ProtocolType: HTTP
+      Description: 新郷観光アプリ API（特典の照合・利用状況）
+
+  RedeemIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt RedeemFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 6000
+
+  RedeemRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /redeem
+      Target: !Sub integrations/${RedeemIntegration}
+
+  RedeemInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RedeemFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/redeem
+
+  EventsIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt EventsFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 12000
+
+  EventsRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /events
+      Target: !Sub integrations/${EventsIntegration}
+
+  EventsInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EventsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/events
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: 連打や機械的な大量アクセスで費用が膨らまないよう、全体に流量制限をかける
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 10
+        ThrottlingBurstLimit: 20
+
+Outputs:
+  ApiUrl:
+    Description: アプリのビルド時に --dart-define=SHINGO_API=<この値> で渡す
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  TableName:
+    Description: 記録の表（server/report.js で集計する）
+    Value: !Ref RecordsTable

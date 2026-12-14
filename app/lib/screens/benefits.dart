@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../logic.dart';
+import '../server_api.dart' show RedeemStatus;
 import '../store.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
@@ -55,7 +56,40 @@ class _Coupon extends StatelessWidget {
       lines: [benefit.title, '担当者が操作してください。消費済みにすると、このクーポンは使えなくなります。'],
       confirm: '消費済みにする',
     );
-    if (ok && context.mounted) StoreScope.read(context).consumeBenefit(benefit.id);
+    if (!ok || !context.mounted) return;
+    final store = StoreScope.read(context);
+
+    // 照合が終わるまで、操作できないようにして待つ
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      barrierColor: const Color(0x8C1E2819),
+      builder: (_) => const PopScope(
+        canPop: false,
+        child: Center(child: CircularProgressIndicator(color: Colors.white)),
+      ),
+    );
+    final outcome = await store.redeemBenefit(benefit.id);
+    if (!context.mounted) return;
+    Navigator.of(context).pop();
+
+    final message = switch (outcome.status) {
+      RedeemStatus.accepted => null,
+      RedeemStatus.alreadyRedeemed => (
+          'このスマホでは使用済みです',
+          '${outcome.redeemedOn != null ? '${formatDisplay(outcome.redeemedOn!)}に' : ''}'
+              'このスマホで使用された記録があります。クーポンは1台につき1回までです。',
+        ),
+      RedeemStatus.offline => (
+          '通信できませんでした',
+          '確認には通信が必要です。電波や Wi-Fi のある場所で、もう一度お試しください。クーポンはまだ使われていません。',
+        ),
+      RedeemStatus.failed => (
+          'うまく処理できませんでした',
+          '時間をおいて、もう一度お試しください。クーポンはまだ使われていません。',
+        ),
+    };
+    if (message != null) await infoSheet(context, title: message.$1, message: message.$2);
   }
 
   @override
